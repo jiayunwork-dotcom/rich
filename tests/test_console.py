@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from typing import Optional, Tuple, Type, Union
+from typing import Any, Callable, Optional, Tuple, Type, Union
 from unittest import mock
 
 import pytest
@@ -1127,3 +1127,319 @@ def test_tty_compatible() -> None:
     assert not console.is_terminal
     # Should not have auto-detected
     assert not console.file.called_isatty
+
+
+_REDACT_WORDS = ("TOKEN7",)
+
+
+@pytest.fixture
+def redacting_console() -> Console:
+    """A recording console that redacts ``TOKEN7`` in its public forms."""
+    return Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=_REDACT_WORDS,
+    )
+
+
+@pytest.fixture
+def public_export(redacting_console: Console) -> Callable[..., str]:
+    """Export the record from a redacting console, leaving it intact by default."""
+
+    def export(*, clear: bool = True, styles: bool = False) -> str:
+        return redacting_console.export_text(clear=clear, styles=styles)
+
+    return export
+
+
+@pytest.fixture
+def public_capture(redacting_console: Console) -> Callable[[str], str]:
+    """Print a string inside a public (redacted) capture and return the result."""
+
+    def capture(text: str) -> str:
+        with redacting_console.capture(public=True) as result:
+            redacting_console.print(text)
+        return result.get()
+
+    return capture
+
+
+@pytest.fixture
+def plain_capture() -> Callable[[str], str]:
+    """Print a string inside a plain capture and return the result."""
+
+    def capture(text: str) -> str:
+        console = Console(file=io.StringIO(), _environ={})
+        with console.capture() as result:
+            console.print(text)
+        return result.get()
+
+    return capture
+
+
+def test_redact_words_validation() -> None:
+    """The word list must be a non-empty tuple of ASCII word characters."""
+    invalid_word_lists: Tuple[Any, ...] = (
+        (),
+        [],
+        "TOKEN7",
+        ("TOKEN7", 7),
+        ("",),
+        ("TO-KEN",),
+        ("TO KEN",),
+        ("TÖKEN",),
+    )
+    for invalid in invalid_word_lists:
+        with pytest.raises(ValueError):
+            Console(file=io.StringIO(), redact_words=invalid)
+    # None disables redaction
+    Console(file=io.StringIO(), redact_words=None)
+
+
+def test_redact_words_default_behaviour_unchanged() -> None:
+    console = Console(record=True, width=100, file=io.StringIO(), _environ={})
+    console.print("[link=https://example.org]foo[/link]")
+    assert console.export_text(clear=False) == "foo\n"
+    assert "https://example.org" in console.export_html(clear=False)
+
+
+def test_redact_words_terminal_not_redacted() -> None:
+    file = io.StringIO()
+    console = Console(file=file, width=60, _environ={}, redact_words=_REDACT_WORDS)
+    console.print("hello TOKEN7 world")
+    assert file.getvalue() == "hello TOKEN7 world\n"
+
+
+def test_redact_words_export_text(
+    redacting_console: Console, public_export: Callable[..., str]
+) -> None:
+    redacting_console.print("before TOKEN7 after")
+    assert public_export(clear=False) == "before ****** after\n"
+
+
+def test_redact_words_case_sensitive(redacting_console: Console) -> None:
+    redacting_console.print("TOKEN7 token7 Token7 TOKEn7")
+    assert redacting_console.export_text() == "****** token7 Token7 TOKEn7\n"
+
+
+def test_redact_words_overlapping_matches(redacting_console: Console) -> None:
+    console = Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=("AB", "ABC", "B"),
+    )
+    console.print("ABC")
+    assert console.export_text() == "***\n"
+
+
+def test_redact_words_across_styles_and_writes(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("[bold]TOK[/]", end="")
+    console.print("EN7 x", end="")
+    console.print("\n", end="")
+    assert console.export_text() == "****** x\n"
+
+
+def test_redact_words_newline_breaks_match(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("TOK")
+    console.print("EN7")
+    assert console.export_text() == "TOK\nEN7\n"
+
+
+def test_redact_words_skips_control_segments(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("a", end="")
+    console.control(Control.bell())
+    console.print("TOKEN7 b")
+    text = console.export_text()
+    assert text == "a****** b\n"
+    assert "\x07" not in text
+
+
+def test_redact_words_keeps_style_drops_link(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("[bold link=https://example.org/secret]TOKEN7[/]")
+    styles_text = console.export_text(clear=False, styles=True)
+    assert "******" in styles_text
+    assert "secret" not in styles_text
+    assert "\x1b[1m" in styles_text
+    html = console.export_html(clear=False)
+    assert "******" in html
+    assert "https://example.org/secret" not in html
+    assert "font-weight: bold" in html
+
+
+def test_redact_words_column_widths_preserved(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print(Panel("hi TOKEN7 x", expand=False))
+    text = console.export_text(clear=False)
+    lines = text.splitlines()
+    assert len(set(len(line) for line in lines)) == 1
+    assert "******" in text
+
+
+def test_redact_words_export_parity(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("TOKEN7 and [i]TOKEN7[/]")
+    assert console.export_text(clear=False).count("******") == 2
+    assert "TOKEN7" not in console.export_html(clear=False)
+    assert "TOKEN7" not in console.export_svg(clear=False)
+    assert console.export_svg(clear=False).count("******") == 2
+
+    with tempfile.TemporaryDirectory() as path:
+        console.print("TOKEN7")
+        for save in (console.save_text, console.save_html, console.save_svg):
+            export_path = os.path.join(path, save.__name__)
+            save(export_path)
+            with open(export_path, "rt", encoding="utf-8") as export_file:
+                assert "TOKEN7" not in export_file.read()
+
+
+def test_redact_words_trailing_prefix_masked() -> None:
+    console = Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=("TOKEN7", "ABC", "XY"),
+    )
+    console.print("end TOKEN", end="")
+    assert console.export_text() == "end *****"
+    console.print("7 more\n", end="")
+    # The retained tail completes the word, so only the new characters of the
+    # match are masked.
+    assert console.export_text() == "* more\n"
+    # Multiple possible suffixes are all masked.
+    console2 = Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=("ABC", "XY"),
+    )
+    console2.print("zz A", end="")
+    assert console2.export_text() == "zz *"
+
+
+def test_redact_words_clear_false_does_not_consume(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("x TOKE", end="")
+    assert console.export_text(clear=False) == "x ****"
+    assert console.export_text(clear=False) == "x ****"
+    # Nothing was consumed, so once the word is complete it is a match.
+    console.print("N7\n", end="")
+    assert console.export_text(clear=False) == "x ******\n"
+
+
+def test_redact_words_clear_boundary(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("a TOKE", end="")
+    assert console.export_text() == "a ****"
+    # Consumed; the retained tail still completes the word on the next export.
+    console.print("N7 b")
+    assert console.export_text() == "** b\n"
+
+
+def test_redact_words_retained_tail_limited(redacting_console: Console) -> None:
+    console = redacting_console
+    console.print("hello TOKEN7")
+    assert console.export_text() == "hello ******\n"
+    # At most len(longest word) - 1 characters are retained, so a new write of a
+    # different word is not spuriously affected.
+    console.print("X")
+    assert console.export_text() == "X\n"
+
+
+def test_redact_public_capture(public_capture: Callable[[str], str]) -> None:
+    assert public_capture("x TOKEN7 y") == "x ****** y\n"
+
+
+def test_redact_public_capture_trailing_prefix_visible(
+    public_capture: Callable[[str], str],
+) -> None:
+    assert public_capture("TOK") == "TOK\n"
+
+
+def test_redact_public_capture_not_terminal() -> None:
+    file = io.StringIO()
+    console = Console(file=file, width=60, _environ={}, redact_words=_REDACT_WORDS)
+    with console.capture(public=True) as capture:
+        console.print("TOKEN7")
+    assert capture.get() == "******\n"
+    assert file.getvalue() == ""
+
+
+def test_redact_public_capture_is_not_recorded(
+    redacting_console: Console, public_capture: Callable[[str], str]
+) -> None:
+    public_capture("x TOKEN7 y")
+    assert redacting_console.export_text() == ""
+
+
+def test_redact_public_capture_does_not_affect_record_matching(
+    redacting_console: Console,
+) -> None:
+    console = redacting_console
+    console.print("a TOKE", end="")
+    with console.capture(public=True):
+        pass
+    assert console.export_text(clear=False) == "a ****"
+    console.print("N7")
+    assert console.export_text(clear=False) == "a ******\n"
+
+
+def test_redact_public_capture_requires_words() -> None:
+    console = Console(file=io.StringIO(), _environ={})
+    with pytest.raises(ValueError):
+        with console.capture(public=True):
+            pass
+
+
+def test_redact_public_capture_nesting(redacting_console: Console) -> None:
+    console = redacting_console
+    with pytest.raises(ValueError):
+        with console.capture(public=True):
+            with console.capture(public=True):
+                pass
+    with pytest.raises(ValueError):
+        with console.capture(public=True):
+            with console.capture():
+                pass
+
+
+def test_redact_plain_capture_unchanged(plain_capture: Callable[[str], str]) -> None:
+    # Plain capture is unredacted and may be nested.
+    console = Console(file=io.StringIO(), _environ={})
+    with console.capture() as outer:
+        with console.capture() as inner:
+            console.print("nested")
+    assert outer.get() == ""
+    assert inner.get() == "nested\n"
+    assert plain_capture("TOKEN7") == "TOKEN7\n"
+
+
+def test_redact_concurrent_export_whole_writes(redacting_console: Console) -> None:
+    """Exports may not observe a partially recorded write."""
+    import threading
+
+    console = redacting_console
+
+    def writer() -> None:
+        for index in range(50):
+            console.print(f"batch{index} TOKEN7")
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    exports = []
+    for _ in range(100):
+        exports.append(console.export_text(clear=True))
+    thread.join()
+    exports.append(console.export_text(clear=True))
+
+    assert all("TOKEN7" not in export for export in exports)
+    assert "".join(exports).count("batch") == 50

@@ -1,5 +1,6 @@
 import inspect
 import os
+import re
 import sys
 import threading
 import zlib
@@ -27,6 +28,8 @@ from typing import (
     NamedTuple,
     Optional,
     Protocol,
+    Sequence,
+    Set,
     TextIO,
     Tuple,
     Type,
@@ -313,39 +316,6 @@ class ScreenUpdate:
             yield from line
 
 
-class Capture:
-    """Context manager to capture the result of printing to the console.
-    See :meth:`~rich.console.Console.capture` for how to use.
-
-    Args:
-        console (Console): A console instance to capture output.
-    """
-
-    def __init__(self, console: "Console") -> None:
-        self._console = console
-        self._result: Optional[str] = None
-
-    def __enter__(self) -> "Capture":
-        self._console.begin_capture()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: Optional[Type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
-    ) -> None:
-        self._result = self._console.end_capture()
-
-    def get(self) -> str:
-        """Get the result of the capture."""
-        if self._result is None:
-            raise CaptureError(
-                "Capture result is not available until context manager exits."
-            )
-        return self._result
-
-
 class ThemeContext:
     """A context manager to use a temporary theme. See :meth:`~rich.console.Console.use_theme` for usage."""
 
@@ -545,6 +515,241 @@ class ConsoleThreadLocals(threading.local):
     theme_stack: ThemeStack
     buffer: List[Segment] = field(default_factory=list)
     buffer_index: int = 0
+    capture_count: int = 0
+    capture_public: bool = False
+
+
+_WORD_PATTERN = re.compile(r"[A-Za-z0-9_]+\Z")
+
+
+class _RecordRedactor:
+    """Masks secret words in the public forms of console output.
+
+    The word list is matched against the rendered text (control segments are ignored),
+    case-sensitively. Matched characters are replaced with ``*`` so that the output keeps
+    its original column widths and styles.
+
+    Args:
+        words (Optional[Sequence[str]]): A non-empty tuple of words to redact, or ``None``
+            to disable redaction.
+
+    Raises:
+        ValueError: If ``words`` is not a non-empty tuple of valid words.
+    """
+
+    def __init__(self, words: Optional[Sequence[str]] = None) -> None:
+        self._words: Tuple[str, ...]
+        self._max_word_length: int
+        # Consumed characters retained across a clearing export, used to complete
+        # a word that straddles the clear boundary. At most ``max_word_length - 1``.
+        self._tail: str = ""
+        if words is None:
+            self._words = ()
+            self._max_word_length = 0
+            return
+        if not isinstance(words, tuple) or not words:
+            raise ValueError(
+                "redact_words must be a non-empty tuple of words, "
+                f"not {type(words).__name__}"
+            )
+        for word in words:
+            if (
+                not isinstance(word, str)
+                or not word
+                or _WORD_PATTERN.match(word) is None
+            ):
+                raise ValueError(
+                    "redact_words must contain non-empty strings made up of ASCII "
+                    f"letters, digits, or underscores; got {word!r}"
+                )
+        self._words = tuple(words)
+        self._max_word_length = max(len(word) for word in self._words)
+
+    @property
+    def active(self) -> bool:
+        """bool: True if a word list was configured."""
+        return bool(self._words)
+
+    def _match_mask(self, text: str) -> Set[int]:
+        """Get the set of character offsets covered by any word occurrence."""
+        mask: Set[int] = set()
+        for word in self._words:
+            start = text.find(word)
+            while start != -1:
+                mask.update(range(start, start + len(word)))
+                # Advance by one character so that overlapping occurrences are found.
+                start = text.find(word, start + 1)
+        return mask
+
+    def _trailing_prefix_length(self, text: str) -> int:
+        """Get the length of the longest proper word prefix at the end of the text."""
+        longest = 0
+        text_length = len(text)
+        for word in self._words:
+            for size in range(min(len(word) - 1, text_length), longest, -1):
+                if text.endswith(word[:size]):
+                    longest = size
+                    break
+        return longest
+
+    @staticmethod
+    def _without_link(style: Optional[Style]) -> Optional[Style]:
+        """Get a copy of the style without a link target.
+
+        Args:
+            style (Optional[Style]): A style, or ``None``.
+
+        Returns:
+            Optional[Style]: The style without its link, or ``None`` if nothing else remains.
+        """
+        if style is None or style.link is None:
+            return style
+        without_link = style.update_link(None)
+        if (
+            without_link.color is None
+            and without_link.bgcolor is None
+            and not without_link._set_attributes
+        ):
+            return None
+        return without_link
+
+    def _mask_segments(
+        self, segments: Sequence[Segment], mask: Set[int]
+    ) -> List[Segment]:
+        """Replace masked characters in a copy of the segments, dropping link targets."""
+        redacted: List[Segment] = []
+        append = redacted.append
+        position = 0
+        for text, style, control in segments:
+            if control:
+                append(Segment(text, style, control))
+                continue
+            masked = "".join(
+                "*" if (position + index) in mask else character
+                for index, character in enumerate(text)
+            )
+            append(Segment(masked, self._without_link(style)))
+            position += len(text)
+        return redacted
+
+    def redact_export(
+        self, segments: Sequence[Segment], *, consume: bool
+    ) -> List[Segment]:
+        """Redact a snapshot of the record buffer.
+
+        Matching runs over the retained tail of previously consumed text followed by
+        the visible text of this snapshot. A trailing proper prefix of a word is
+        masked, so the end of the record may not reveal a partial secret.
+
+        Args:
+            segments (Sequence[Segment]): A snapshot of the record buffer.
+            consume (bool): True if the snapshot was taken with ``clear=True``.
+
+        Returns:
+            List[Segment]: Segments with masked characters and link targets removed.
+        """
+        if not self.active:
+            return list(segments)
+        visible_text = "".join(
+            text for text, _style, control in segments if not control
+        )
+        tail = self._tail
+        tail_length = len(tail)
+        context = tail + visible_text
+        mask = {
+            position - tail_length
+            for position in self._match_mask(context)
+            if position >= tail_length
+        }
+        trailing_length = self._trailing_prefix_length(context.rstrip("\n"))
+        if trailing_length:
+            # Only mask the part of the trailing prefix still in this snapshot.
+            # Trailing line breaks don't hide a prefix at the end of the last line.
+            end = len(context.rstrip("\n"))
+            start = max(end - trailing_length, tail_length)
+            mask.update(position - tail_length for position in range(start, end))
+        redacted = self._mask_segments(segments, mask)
+        if consume:
+            keep = self._max_word_length - 1
+            self._tail = context[-keep:] if keep else ""
+        return redacted
+
+    def redact_capture(self, segments: Sequence[Segment]) -> List[Segment]:
+        """Redact a public capture, independently of any record state.
+
+        A trailing incomplete prefix is left visible, as required for captures.
+
+        Args:
+            segments (Sequence[Segment]): The captured segments.
+
+        Returns:
+            List[Segment]: Segments with masked characters and link targets removed.
+        """
+        if not self.active:
+            return list(segments)
+        visible_text = "".join(
+            text for text, _style, control in segments if not control
+        )
+        return [
+            segment
+            for segment in self._mask_segments(segments, self._match_mask(visible_text))
+            if not segment.control
+        ]
+
+
+class Capture:
+    """Context manager to capture the result of printing to the console.
+    See :meth:`~rich.console.Console.capture` for how to use.
+
+    Args:
+        console (Console): A console instance to capture output.
+        public (bool, optional): Redact secret words from the captured text. Defaults to False.
+    """
+
+    def __init__(self, console: "Console", public: bool = False) -> None:
+        self._console = console
+        self._public = public
+        self._result: Optional[str] = None
+
+    def __enter__(self) -> "Capture":
+        console = self._console
+        thread_locals = console._thread_locals
+        if self._public:
+            if not console._redactor.active:
+                raise ValueError(
+                    "public capture requires Console to be constructed with redact_words"
+                )
+            if thread_locals.capture_count:
+                raise ValueError("public capture may not be nested inside a capture")
+            thread_locals.capture_public = True
+        elif thread_locals.capture_public:
+            raise ValueError("capture may not be nested inside a public capture")
+        thread_locals.capture_count += 1
+        console.begin_capture()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        console = self._console
+        thread_locals = console._thread_locals
+        thread_locals.capture_count -= 1
+        if self._public:
+            thread_locals.capture_public = False
+            self._result = console.end_public_capture()
+        else:
+            self._result = console.end_capture()
+
+    def get(self) -> str:
+        """Get the result of the capture."""
+        if self._result is None:
+            raise CaptureError(
+                "Capture result is not available until context manager exits."
+            )
+        return self._result
 
 
 class RenderHook(ABC):
@@ -618,6 +823,10 @@ class Console:
         get_datetime (Callable[[], datetime], optional): Callable that gets the current time as a datetime.datetime object (used by Console.log),
             or None for datetime.now.
         get_time (Callable[[], time], optional): Callable that gets the current time in seconds, default uses time.monotonic.
+        redact_words (Tuple[str, ...], optional): A non-empty tuple of words to mask in the public
+            forms of the console output (exports and public captures). Each word must contain only
+            ASCII letters, digits, and underscores. Words are matched case-sensitively against the
+            rendered text. Defaults to ``None`` for no redaction.
     """
 
     _environ: Mapping[str, str] = os.environ
@@ -654,6 +863,7 @@ class Console:
         safe_box: bool = True,
         get_datetime: Optional[Callable[[], datetime]] = None,
         get_time: Optional[Callable[[], float]] = None,
+        redact_words: Optional[Tuple[str, ...]] = None,
         _environ: Optional[Mapping[str, str]] = None,
     ):
         # Copy of os.environ allows us to replace it for testing
@@ -748,10 +958,11 @@ class Console:
         )
 
         self._record_buffer_lock = threading.RLock()
-        self._thread_locals = ConsoleThreadLocals(
+        self._thread_locals: ConsoleThreadLocals = ConsoleThreadLocals(
             theme_stack=ThemeStack(themes.DEFAULT if theme is None else theme)
         )
         self._record_buffer: List[Segment] = []
+        self._redactor: _RecordRedactor = _RecordRedactor(redact_words)
         self._render_hooks: List[RenderHook] = []
         self._live_stack: List[Live] = []
         self._is_alt_screen = False
@@ -880,6 +1091,18 @@ class Console:
             str: Console output.
         """
         render_result = self._render_buffer(self._buffer)
+        del self._buffer[:]
+        self._exit_buffer()
+        return render_result
+
+    def end_public_capture(self) -> str:
+        """End a public capture mode and return the redacted captured string.
+
+        Returns:
+            str: Redacted console output.
+        """
+        segments = self._redactor.redact_capture(self._buffer)
+        render_result = self._render_buffer(segments)
         del self._buffer[:]
         self._exit_buffer()
         return render_result
@@ -1099,9 +1322,15 @@ class Console:
         """Play a 'bell' sound (if supported by the terminal)."""
         self.control(Control.bell())
 
-    def capture(self) -> Capture:
+    def capture(self, *, public: bool = False) -> Capture:
         """A context manager to *capture* the result of print() or log() in a string,
         rather than writing it to the console.
+
+        Args:
+            public (bool, optional): Enable redaction of the configured ``redact_words`` in the
+                captured text. The capture is not written to the terminal or the record, and does
+                not affect the redaction state of the record. Requires ``redact_words`` to have
+                been set on the console. Defaults to False.
 
         Example:
             >>> from rich.console import Console
@@ -1113,7 +1342,7 @@ class Console:
         Returns:
             Capture: Context manager with disables writing to the terminal.
         """
-        capture = Capture(self)
+        capture = Capture(self, public=public)
         return capture
 
     def pager(
@@ -2187,16 +2416,20 @@ class Console:
         ), "To export console contents set record=True in the constructor or instance"
 
         with self._record_buffer_lock:
+            segments = self._redactor.redact_export(
+                self._record_buffer[:], consume=clear
+            )
+            if self._redactor.active:
+                # Public output drops control segments.
+                segments = list(Segment.filter_control(segments))
             if styles:
                 text = "".join(
                     (style.render(text) if style else text)
-                    for text, style, _ in self._record_buffer
+                    for text, style, _ in segments
                 )
             else:
                 text = "".join(
-                    segment.text
-                    for segment in self._record_buffer
-                    if not segment.control
+                    segment.text for segment in segments if not segment.control
                 )
             if clear:
                 del self._record_buffer[:]
@@ -2249,9 +2482,12 @@ class Console:
         render_code_format = CONSOLE_HTML_FORMAT if code_format is None else code_format
 
         with self._record_buffer_lock:
+            segments = self._redactor.redact_export(
+                self._record_buffer[:], consume=clear
+            )
             if inline_styles:
                 for text, style, _ in Segment.filter_control(
-                    Segment.simplify(self._record_buffer)
+                    Segment.simplify(segments)
                 ):
                     text = escape(text)
                     if style:
@@ -2263,7 +2499,7 @@ class Console:
             else:
                 styles: Dict[str, int] = {}
                 for text, style, _ in Segment.filter_control(
-                    Segment.simplify(self._record_buffer)
+                    Segment.simplify(segments)
                 ):
                     text = escape(text)
                     if style:
@@ -2438,7 +2674,11 @@ class Console:
             )
 
         with self._record_buffer_lock:
-            segments = list(Segment.filter_control(self._record_buffer))
+            segments = list(
+                Segment.filter_control(
+                    self._redactor.redact_export(self._record_buffer[:], consume=clear)
+                )
+            )
             if clear:
                 self._record_buffer.clear()
 
