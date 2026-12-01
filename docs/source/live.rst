@@ -140,6 +140,17 @@ If you have another Console object you want to use, pass it in to the :class:`~r
 
     If you are passing in a file console, the live display only show the last item once the live context is left.
 
+Recording and exporting
+~~~~~~~~~~~~~~~~~~~~~~~
+
+When a :class:`~rich.live.Live` is attached to a Console constructed with ``record=True``, the live display's redraws stay terminal-only: they are never written to the record, so content that was overwritten on screen can not leak into an export. The ordinary ``print()`` / ``log()`` output emitted while the display runs is still recorded once, in write order, even when it shares a redraw with the live display.
+
+The final frame of a Live display enters the record only when the display ends normally (a context manager exit or a call to :meth:`~rich.live.Live.stop`), as a standalone block on its own line, ending with a line break. The frame appears in ``export_text``, ``export_html``, ``export_svg`` and the matching ``save_*`` methods exactly once, and is redacted like any other content when ``redact_words`` was set.
+
+A display created with ``transient=True`` or ``screen=True`` leaves nothing behind when it ends, so none of its frames are recorded. Calling :meth:`~rich.live.Live.stop` more than once adds nothing further; starting the same Live again records a new, separate final frame. Nested Live displays each follow the same rule, with an inner display's final frame recorded when the inner display stops and the outer display's frame recorded when the outer display stops.
+
+Exporting with ``clear=False`` lets you inspect the same record repeatedly; ``clear=True`` only removes content already recorded, so a Live that ends afterwards can still be exported. A Console without ``redact_words`` records the same frames and prints without masking.
+
 Redirecting stdout / stderr
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

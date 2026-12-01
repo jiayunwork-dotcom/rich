@@ -178,6 +178,47 @@ class Control:
             yield self.segment
 
 
+class _LiveFrameBoundary:
+    """A renderable that emits a record-only Live frame marker.
+
+    The marker segment carries an empty text and no terminal bytes, so it has no
+    effect on the display; a recording Console uses it to exclude the enclosed
+    live frame from its record buffer.
+    """
+
+    __slots__ = ["segment"]
+
+    def __init__(self, control_type: ControlType) -> None:
+        self.segment = Segment("", None, ((control_type,),))
+
+    def __rich_console__(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> "RenderResult":
+        yield self.segment
+
+
+class _LiveFrameStart(_LiveFrameBoundary):
+    """Marks the start of a Live display frame inside a render batch.
+
+    The marker is not written to the terminal; a recording Console uses it to
+    exclude the live frame from its record buffer.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(ControlType.LIVE_FRAME_START)
+
+
+class _LiveFrameEnd(_LiveFrameBoundary):
+    """Marks the end of a Live display frame inside a render batch.
+
+    The marker is not written to the terminal; a recording Console uses it to
+    exclude the live frame from its record buffer.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(ControlType.LIVE_FRAME_END)
+
+
 def strip_control_codes(
     text: str, _translate_table: Dict[int, None] = _CONTROL_STRIP_TRANSLATE
 ) -> str:

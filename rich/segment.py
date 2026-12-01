@@ -51,6 +51,14 @@ class ControlType(IntEnum):
     CURSOR_MOVE_TO = 14
     ERASE_IN_LINE = 15
     SET_WINDOW_TITLE = 16
+    # Internal markers that delimit a Live display frame inside a render batch.
+    # They carry no terminal output, but the Console record uses them to exclude
+    # transient live frames from the recorded (and exported) output.
+    LIVE_FRAME_START = 17
+    LIVE_FRAME_END = 18
+    # Internal marker asking the record to drop the bare line break that follows
+    # it in the same batch; the line break is still written to the terminal.
+    LIVE_SKIP_LINE = 19
 
 
 ControlCode = Union[

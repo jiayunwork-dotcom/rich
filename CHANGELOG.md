@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `redact_words` to `Console` to mask secret words in exports and `capture(public=True)`
 
+### Fixed
+
+- A recording Console no longer keeps the intermediate redraws of a `Live` display (including `Progress`); only regular output and the final frame of a non-transient display are recorded, and the recorded final frame is redacted like any other content
+
 ## [14.2.0] - 2025-10-09
 
 ### Changed

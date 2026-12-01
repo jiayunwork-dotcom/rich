@@ -58,7 +58,7 @@ from .protocol import rich_cast
 from .region import Region
 from .scope import render_scope
 from .screen import Screen
-from .segment import Segment
+from .segment import ControlType, Segment
 from .style import Style, StyleType
 from .styled import Styled
 from .terminal_theme import DEFAULT_TERMINAL_THEME, SVG_EXPORT_THEME, TerminalTheme
@@ -1056,6 +1056,77 @@ class Console:
         """Clear the Live instance. Used by the Live context manager (no need to call directly)."""
         with self._lock:
             self._live_stack.pop()
+
+    @staticmethod
+    def _without_live_frames(segments: List[Segment]) -> List[Segment]:
+        """Remove Live display frames, and their marker segments, from a render batch.
+
+        Segments delimited by the ``LIVE_FRAME_START`` / ``LIVE_FRAME_END`` markers
+        belong to a live display: they are still written to the terminal, but are
+        never appended to the record buffer. Markers without a matching pair are
+        dropped as well. A single bare line segment flagged through
+        :meth:`_record_skipping_next_line` is likewise omitted (the terminal still
+        receives it, but it belongs to Live's cursor bookkeeping rather than content).
+
+        Args:
+            segments (List[Segment]): The segments of a single render batch.
+
+        Returns:
+            List[Segment]: The segments that may be recorded.
+        """
+        recordable: List[Segment] = []
+        append = recordable.append
+        inside_live_frame = False
+        skip_next_line = False
+        for segment in segments:
+            if segment.control:
+                control_types = {code[0] for code in segment.control}
+                if ControlType.LIVE_FRAME_START in control_types:
+                    inside_live_frame = True
+                    continue
+                if ControlType.LIVE_FRAME_END in control_types:
+                    inside_live_frame = False
+                    continue
+                if ControlType.LIVE_SKIP_LINE in control_types:
+                    skip_next_line = True
+                    continue
+            if skip_next_line:
+                skip_next_line = False
+                if segment.text == "\n" and not segment.control:
+                    continue
+            if not inside_live_frame:
+                append(segment)
+        return recordable
+
+    def _record_skipping_next_line(self) -> None:
+        """Arrange for the next bare ``\\n`` written in this batch to stay out of the record.
+
+        Live displays write a trailing line break for cursor positioning even when
+        their final frame is recorded separately as a standalone block; the line
+        break must still reach the terminal but must not be duplicated in the record.
+        """
+        if self.record:
+            self._buffer.append(Segment("", None, ((ControlType.LIVE_SKIP_LINE,),)))
+
+    def record_live_frame(self, segments: List[Segment]) -> None:
+        """Record the final frame of a Live display as a standalone block.
+
+        Used by :meth:`~rich.live.Live.stop` so that a recorded console keeps the
+        last frame of a non-transient live display without any of the intermediate
+        redraws. The block ends with exactly one line break and is redacted like
+        any other recorded content.
+
+        Args:
+            segments (List[Segment]): The segments that make up the final frame.
+        """
+        if not self.record:
+            return
+        frame = list(segments)
+        while frame and frame[-1].text == "\n" and not frame[-1].control:
+            frame.pop()
+        with self._record_buffer_lock:
+            self._record_buffer.extend(frame)
+            self._record_buffer.append(Segment.line())
 
     def push_render_hook(self, hook: RenderHook) -> None:
         """Add a new render hook to the stack.
@@ -2274,7 +2345,9 @@ class Console:
         with self._lock:
             if self.record and not self._buffer_index:
                 with self._record_buffer_lock:
-                    self._record_buffer.extend(self._buffer[:])
+                    # Live display frames are terminal-only; only regular output
+                    # (and the final frames explicitly logged by Live.stop) is kept.
+                    self._record_buffer.extend(self._without_live_frames(self._buffer))
 
             if self._buffer_index == 0:
                 if self.is_jupyter:  # pragma: no cover

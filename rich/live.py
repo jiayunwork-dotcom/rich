@@ -7,7 +7,7 @@ from typing import IO, TYPE_CHECKING, Any, Callable, List, Optional, TextIO, Typ
 
 from . import get_console
 from .console import Console, ConsoleRenderable, Group, RenderableType, RenderHook
-from .control import Control
+from .control import Control, _LiveFrameEnd, _LiveFrameStart
 from .file_proxy import FileProxy
 from .jupyter import JupyterMixin
 from .live_render import LiveRender, VerticalOverflowMethod
@@ -142,6 +142,27 @@ class Live(JupyterMixin, RenderHook):
                 self._refresh_thread = _RefreshThread(self, self.refresh_per_second)
                 self._refresh_thread.start()
 
+    def _record_final_frame(self) -> None:
+        """Log the last frame as a standalone record block.
+
+        For a nested Live the frame is drawn as part of the outer Live's render,
+        so this Live's own :class:`LiveRender` may never have been rendered and
+        have no cached frame; render the current renderable once in that case.
+        """
+        frame = self._live_render.last_frame
+        if not frame:
+            frame = list(
+                self.console.render(
+                    self.get_renderable(),
+                    self.console.options.update(
+                        height=self.console.height,
+                        overflow="ignore",
+                        no_wrap=True,
+                    ),
+                )
+            )
+        self.console.record_live_frame(frame)
+
     def stop(self) -> None:
         """Stop live rendering display."""
         with self._lock:
@@ -151,7 +172,11 @@ class Live(JupyterMixin, RenderHook):
             self.console.clear_live()
             if self._nested:
                 if not self.transient:
-                    self.console.print(self.renderable)
+                    # The outer Live redraws the whole stack on the terminal, but
+                    # the record only keeps this inner frame, as its own block.
+                    self._record_final_frame()
+                    if not self.console.record:
+                        self.console.print(self.renderable)
                 return
 
             if self.auto_refresh and self._refresh_thread is not None:
@@ -159,14 +184,26 @@ class Live(JupyterMixin, RenderHook):
                 self._refresh_thread = None
             # allow it to fully render on the last even if overflow
             self.vertical_overflow = "visible"
+            # A transient display (including every alternate-screen display) is
+            # erased on exit, so its frames never enter the record.
+            record_frame = self.console.record and not self.transient
             with self.console:
                 try:
                     if not self._alt_screen and not self.console.is_jupyter:
                         self.refresh()
                 finally:
+                    if record_frame:
+                        # The final refresh rendered the frame exactly once; reuse
+                        # those segments rather than rendering the user's renderable
+                        # again, and log them as a standalone, newline-terminated block.
+                        self._record_final_frame()
                     self._disable_redirect_io()
                     self.console.pop_render_hook()
                     if not self._alt_screen and self.console.is_terminal:
+                        # The terminal always gets its trailing line; when recording
+                        # it is excluded from the record so the standalone final
+                        # frame block remains the only newline-terminated entry.
+                        self.console._record_skipping_next_line()
                         self.console.line()
                     self.console.show_cursor(True)
                     if self._alt_screen:
@@ -284,11 +321,27 @@ class Live(JupyterMixin, RenderHook):
                     if self._alt_screen
                     else self._live_render.position_cursor()
                 )
-                renderables = [reset, *renderables, self._live_render]
+                # Only the live display itself is marked terminal-only: a recording
+                # Console therefore keeps print()/log() output from the same batch,
+                # in write order, but skips every redraw of the live frame.
+                renderables = [
+                    reset,
+                    *renderables,
+                    _LiveFrameStart(),
+                    self._live_render,
+                    _LiveFrameEnd(),
+                ]
         elif (
             not self._started and not self.transient
         ):  # if it is finished render the final output for files or dumb_terminals
-            renderables = [*renderables, self._live_render]
+            # Mark the frame so a recording Console skips it here too; Live.stop
+            # logs the same final frame as a standalone, newline-terminated block.
+            renderables = [
+                *renderables,
+                _LiveFrameStart(),
+                self._live_render,
+                _LiveFrameEnd(),
+            ]
 
         return renderables
 

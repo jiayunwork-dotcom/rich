@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Literal
+from typing import List, Optional, Tuple, Literal
 
 
 from ._loop import loop_last
@@ -29,6 +29,14 @@ class LiveRender:
         self.style = style
         self.vertical_overflow = vertical_overflow
         self._shape: Optional[Tuple[int, int]] = None
+        # Segments of the most recent frame, retained so a recording Console can
+        # log the final frame without rendering the user's renderable a second time.
+        self._last_frame: List[Segment] = []
+
+    @property
+    def last_frame(self) -> List[Segment]:
+        """List[Segment]: Segments of the most recently rendered frame."""
+        return self._last_frame
 
     def set_renderable(self, renderable: RenderableType) -> None:
         """Set a new renderable.
@@ -100,7 +108,13 @@ class LiveRender:
         self._shape = shape
 
         new_line = Segment.line()
+        frame: List[Segment] = []
+        append = frame.append
         for last, line in loop_last(lines):
-            yield from line
+            for segment in line:
+                append(segment)
+                yield segment
             if not last:
+                append(new_line)
                 yield new_line
+        self._last_frame = frame
