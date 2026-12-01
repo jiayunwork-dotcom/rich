@@ -1,5 +1,6 @@
 import datetime
 import io
+import json
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from rich.console import (
     ConsoleOptions,
     ScreenUpdate,
     group,
+    load_sealed_record,
 )
 from rich.control import Control
 from rich.measure import measure_renderables
@@ -1443,3 +1445,286 @@ def test_redact_concurrent_export_whole_writes(redacting_console: Console) -> No
 
     assert all("TOKEN7" not in export for export in exports)
     assert "".join(exports).count("batch") == 50
+
+
+# ---------------------------------------------------------------------------
+# Sealed records
+# ---------------------------------------------------------------------------
+
+_SEAL_KEY = b"0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture
+def sealed_path() -> str:
+    with tempfile.TemporaryDirectory() as directory:
+        yield os.path.join(directory, "sealed.json")
+
+
+def test_seal_record_round_trip(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    console = redacting_console
+    console.print("hello TOKEN7 world")
+    assert console.seal_record(sealed_path, key=_SEAL_KEY) is None
+
+    with open(sealed_path, "rb") as sealed_file:
+        document = sealed_file.read()
+    assert set(json.loads(document.decode("utf-8"))) == {"text", "html", "mac"}
+
+    loaded = load_sealed_record(sealed_path, key=_SEAL_KEY)
+    assert set(loaded) == {"text", "html"}
+    assert loaded["text"] == "hello ****** world\n"
+    assert "******" in loaded["html"]
+    assert "TOKEN7" not in loaded["html"]
+    # The sealed contents are consumed from the record.
+    assert console.export_text() == ""
+
+
+def test_seal_record_matches_default_exports(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    console = redacting_console
+    console.print("[bold]TOKEN7[/] and plain")
+    console.seal_record(sealed_path, key=_SEAL_KEY)
+    loaded = load_sealed_record(sealed_path, key=_SEAL_KEY)
+    assert loaded["text"] == "****** and plain\n"
+    assert "font-weight: bold" in loaded["html"]
+    assert "TOKEN7" not in loaded["html"]
+
+
+def test_seal_record_with_proxy_tail(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    from rich.file_proxy import FileProxy
+
+    console = redacting_console
+    proxy = FileProxy(console, console.file)
+    console.print("body")
+    proxy.write("pending-tail")
+
+    console.seal_record(sealed_path, key=_SEAL_KEY, proxy=proxy)
+    loaded = load_sealed_record(sealed_path, key=_SEAL_KEY)
+    # The tail is appended literally, without an added newline.
+    assert loaded["text"] == "body\npending-tail"
+    assert "TOKEN7" not in loaded["html"]
+
+
+def test_seal_record_redacts_word_across_record_and_tail(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    from rich.file_proxy import FileProxy
+
+    console = redacting_console
+    proxy = FileProxy(console, console.file)
+    console.print("x TOKE", end="")
+    proxy.write("N7 y")
+
+    console.seal_record(sealed_path, key=_SEAL_KEY, proxy=proxy)
+    loaded = load_sealed_record(sealed_path, key=_SEAL_KEY)
+    assert loaded["text"] == "x ****** y"
+    assert "TOKEN7" not in loaded["text"]
+    assert "TOKEN7" not in loaded["html"]
+
+
+def test_seal_record_requires_record(sealed_path: str) -> None:
+    console = Console(
+        file=io.StringIO(), _environ={}, redact_words=_REDACT_WORDS
+    )
+    with pytest.raises(ValueError):
+        console.seal_record(sealed_path, key=_SEAL_KEY)
+    assert not os.path.exists(sealed_path)
+
+
+def test_seal_record_requires_redact_words(sealed_path: str) -> None:
+    console = Console(record=True, file=io.StringIO(), _environ={})
+    with pytest.raises(ValueError):
+        console.seal_record(sealed_path, key=_SEAL_KEY)
+    assert not os.path.exists(sealed_path)
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [b"", b"short", b"x" * 31, b"x" * 33, "x" * 32, bytearray(b"x" * 32)],
+)
+def test_seal_record_validates_key(
+    redacting_console: Console, sealed_path: str, bad_key: Any
+) -> None:
+    with pytest.raises(ValueError):
+        redacting_console.seal_record(sealed_path, key=bad_key)
+    assert not os.path.exists(sealed_path)
+
+
+def test_seal_record_rejects_foreign_proxy(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    from rich.file_proxy import FileProxy
+
+    other = Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=_REDACT_WORDS,
+    )
+    with pytest.raises(ValueError):
+        redacting_console.seal_record(
+            sealed_path, key=_SEAL_KEY, proxy=FileProxy(other, other.file)
+        )
+    with pytest.raises(ValueError):
+        redacting_console.seal_record(
+            sealed_path, key=_SEAL_KEY, proxy=io.StringIO()
+        )
+    assert not os.path.exists(sealed_path)
+
+
+def test_seal_record_rejects_non_ascii_tail(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    from rich.file_proxy import FileProxy
+
+    console = redacting_console
+    proxy = FileProxy(console, console.file)
+    proxy.write("café")
+    with pytest.raises(ValueError):
+        console.seal_record(sealed_path, key=_SEAL_KEY, proxy=proxy)
+    assert not os.path.exists(sealed_path)
+    # Nothing was consumed: the tail can still be flushed normally.
+    proxy.flush()
+    assert console.export_text() == "café\n"
+
+
+def test_seal_record_refuses_occupied_path(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    console = redacting_console
+    console.print("TOKEN7")
+    with open(sealed_path, "w", encoding="utf-8") as occupied:
+        occupied.write("preexisting")
+    with pytest.raises(ValueError):
+        console.seal_record(sealed_path, key=_SEAL_KEY)
+    with open(sealed_path, encoding="utf-8") as sealed_file:
+        assert sealed_file.read() == "preexisting"
+    assert "******" in console.export_text(clear=False)
+
+
+def test_seal_record_continues_after_seal(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    console = redacting_console
+    console.print("one TOKEN7")
+    console.seal_record(sealed_path, key=_SEAL_KEY)
+
+    with tempfile.TemporaryDirectory() as directory:
+        second_path = os.path.join(directory, "second.json")
+        console.print("two TOKEN7")
+        console.seal_record(second_path, key=_SEAL_KEY)
+        second = load_sealed_record(second_path, key=_SEAL_KEY)
+        assert second["text"] == "two ******\n"
+
+
+def test_seal_record_clears_redaction_context_once(
+    sealed_path: str,
+) -> None:
+    console = Console(
+        record=True,
+        width=60,
+        file=io.StringIO(),
+        _environ={},
+        redact_words=("TOKEN7", "ABC", "XY"),
+    )
+    console.print("end TOKEN", end="")
+    console.seal_record(sealed_path, key=_SEAL_KEY)
+    # The retained tail completes the word across the seal boundary.
+    console.print("7 done")
+    assert console.export_text() == "* done\n"
+
+
+def test_load_sealed_record_wrong_key(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    redacting_console.print("TOKEN7")
+    redacting_console.seal_record(sealed_path, key=_SEAL_KEY)
+    with pytest.raises(ValueError):
+        load_sealed_record(sealed_path, key=b"y" * 32)
+
+
+def test_load_sealed_record_detects_tampering(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    console = redacting_console
+    console.print("TOKEN7")
+    console.seal_record(sealed_path, key=_SEAL_KEY)
+
+    with open(sealed_path, encoding="utf-8") as sealed_file:
+        document = json.load(sealed_file)
+    document["text"] = document["text"] + "tampered"
+    with open(sealed_path, "w", encoding="utf-8") as sealed_file:
+        json.dump(document, sealed_file)
+    with pytest.raises(ValueError):
+        load_sealed_record(sealed_path, key=_SEAL_KEY)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["{not json", json.dumps({"text": "a", "html": "b"})],
+)
+def test_load_sealed_record_rejects_bad_format(
+    sealed_path: str, contents: str
+) -> None:
+    with open(sealed_path, "w", encoding="utf-8") as sealed_file:
+        sealed_file.write(contents)
+    with pytest.raises(ValueError):
+        load_sealed_record(sealed_path, key=_SEAL_KEY)
+
+
+def test_load_sealed_record_validates_key(sealed_path: str) -> None:
+    with pytest.raises(ValueError):
+        load_sealed_record(sealed_path, key=b"too-short")
+
+
+def test_load_sealed_record_missing_path_raises_oserror() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        with pytest.raises(OSError):
+            load_sealed_record(
+                os.path.join(directory, "missing.json"), key=_SEAL_KEY
+            )
+
+
+def test_seal_record_runtime_error_leaves_no_trace(
+    redacting_console: Console, sealed_path: str
+) -> None:
+    import threading
+
+    from rich.file_proxy import FileProxy
+
+    console = redacting_console
+    proxy = FileProxy(console, console.file)
+    proxy.write("pending-tail")
+
+    race = threading.Event()
+    proceed = threading.Event()
+    original_commit = FileProxy._seal_commit
+
+    def racing_commit(self: FileProxy, tail: str) -> None:
+        if self is proxy:
+            race.set()
+            proceed.wait(5)
+        original_commit(self, tail)
+
+    def racer() -> None:
+        race.wait(5)
+        proxy.write("\n")
+        proceed.set()
+
+    FileProxy._seal_commit = racing_commit
+    thread = threading.Thread(target=racer)
+    thread.start()
+    try:
+        with pytest.raises(RuntimeError):
+            console.seal_record(sealed_path, key=_SEAL_KEY, proxy=proxy)
+    finally:
+        FileProxy._seal_commit = original_commit
+        thread.join()
+    assert not os.path.exists(sealed_path)
+    # The racing newline transferred the tail through the ordinary path.
+    assert console.file.getvalue() == "pending-tail\n"

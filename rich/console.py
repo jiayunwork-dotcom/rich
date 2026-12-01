@@ -1,10 +1,15 @@
+import hashlib
+import hmac
 import inspect
+import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import zlib
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
@@ -22,6 +27,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -67,6 +73,7 @@ from .theme import Theme, ThemeStack
 
 if TYPE_CHECKING:
     from ._windows import WindowsConsoleFeatures
+    from .file_proxy import FileProxy
     from .live import Live
     from .status import Status
 
@@ -107,6 +114,27 @@ _TERM_COLORS = {
     "256color": ColorSystem.EIGHT_BIT,
     "16color": ColorSystem.STANDARD,
 }
+
+_SEAL_KEY_LENGTH = 32
+_SEAL_PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]*\Z")
+_SEAL_FIELDS = ("text", "html", "mac")
+
+
+def _sealed_payload(text: str, html: str) -> bytes:
+    """Build the canonical authenticated payload for a sealed record."""
+    return json.dumps(
+        {"text": text, "html": html},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def _sealed_mac(text: str, html: str, key: bytes) -> str:
+    """Compute the HMAC-SHA256 authenticator of a sealed record."""
+    return hmac.new(
+        key, _sealed_payload(text, html), hashlib.sha256
+    ).hexdigest()
 
 
 class ConsoleDimensions(NamedTuple):
@@ -517,6 +545,8 @@ class ConsoleThreadLocals(threading.local):
     buffer_index: int = 0
     capture_count: int = 0
     capture_public: bool = False
+    # When positive, rendered output goes to the terminal but not the record.
+    record_suspended: int = 0
 
 
 _WORD_PATTERN = re.compile(r"[A-Za-z0-9_]+\Z")
@@ -632,24 +662,21 @@ class _RecordRedactor:
             position += len(text)
         return redacted
 
-    def redact_export(
-        self, segments: Sequence[Segment], *, consume: bool
-    ) -> List[Segment]:
-        """Redact a snapshot of the record buffer.
+    def _redact(self, segments: Sequence[Segment]) -> Tuple[List[Segment], str]:
+        """Redact segments using the retained tail of previously consumed text.
 
-        Matching runs over the retained tail of previously consumed text followed by
-        the visible text of this snapshot. A trailing proper prefix of a word is
-        masked, so the end of the record may not reveal a partial secret.
+        Matching runs over the retained tail followed by the visible text of
+        this snapshot. A trailing proper prefix of a word is masked, so the end
+        of the record may not reveal a partial secret.
 
         Args:
-            segments (Sequence[Segment]): A snapshot of the record buffer.
-            consume (bool): True if the snapshot was taken with ``clear=True``.
+            segments (Sequence[Segment]): A snapshot of the record buffer. A
+                literal proxy tail should be appended as a plain ``Segment``.
 
         Returns:
-            List[Segment]: Segments with masked characters and link targets removed.
+            Tuple[List[Segment], str]: The redacted segments and the retained tail
+            that a consuming caller should store on the redactor.
         """
-        if not self.active:
-            return list(segments)
         visible_text = "".join(
             text for text, _style, control in segments if not control
         )
@@ -669,10 +696,47 @@ class _RecordRedactor:
             start = max(end - trailing_length, tail_length)
             mask.update(position - tail_length for position in range(start, end))
         redacted = self._mask_segments(segments, mask)
+        keep = self._max_word_length - 1
+        new_tail = context[-keep:] if keep else ""
+        return redacted, new_tail
+
+    def redact_export(
+        self, segments: Sequence[Segment], *, consume: bool
+    ) -> List[Segment]:
+        """Redact a snapshot of the record buffer.
+
+        Matching runs over the retained tail of previously consumed text followed by
+        the visible text of this snapshot. A trailing proper prefix of a word is
+        masked, so the end of the record may not reveal a partial secret.
+
+        Args:
+            segments (Sequence[Segment]): A snapshot of the record buffer.
+            consume (bool): True if the snapshot was taken with ``clear=True``.
+
+        Returns:
+            List[Segment]: Segments with masked characters and link targets removed.
+        """
+        if not self.active:
+            return list(segments)
+        redacted, new_tail = self._redact(segments)
         if consume:
-            keep = self._max_word_length - 1
-            self._tail = context[-keep:] if keep else ""
+            self._tail = new_tail
         return redacted
+
+    def redact_sealed(self, segments: Sequence[Segment]) -> Tuple[List[Segment], str]:
+        """Redact the combined contents of a seal without mutating redactor state.
+
+        Args:
+            segments (Sequence[Segment]): A snapshot of the record buffer with the
+                literal proxy tail appended as a plain ``Segment``.
+
+        Returns:
+            Tuple[List[Segment], str]: The redacted segments and the retained tail
+            to store once the seal has been published.
+        """
+        if not self.active:
+            return list(segments), ""
+        return self._redact(segments)
 
     def redact_capture(self, segments: Sequence[Segment]) -> List[Segment]:
         """Redact a public capture, independently of any record state.
@@ -1083,6 +1147,21 @@ class Console:
     def begin_capture(self) -> None:
         """Begin capturing console output. Call :meth:`end_capture` to exit capture mode and return output."""
         self._enter_buffer()
+
+    @contextmanager
+    def _suspend_record(self) -> "Iterator[None]":
+        """Write to the terminal without appending to the record buffer."""
+        thread_locals = self._thread_locals
+        thread_locals.record_suspended += 1
+        try:
+            yield
+        finally:
+            thread_locals.record_suspended -= 1
+
+    def _print_terminal_only(self, text: str, *, end: str = "\n") -> None:
+        """Print literal text to the terminal without recording it."""
+        with self._suspend_record():
+            self.print(text, end=end, highlight=False, markup=False, emoji=False)
 
     def end_capture(self) -> str:
         """End capture mode and return captured string.
@@ -2272,7 +2351,11 @@ class Console:
         """Write the buffer to the output file."""
 
         with self._lock:
-            if self.record and not self._buffer_index:
+            if (
+                self.record
+                and not self._buffer_index
+                and not self._thread_locals.record_suspended
+            ):
                 with self._record_buffer_lock:
                     self._record_buffer.extend(self._buffer[:])
 
@@ -2399,6 +2482,77 @@ class Console:
                 result = input()
         return result
 
+    def _render_export_text(
+        self, segments: Sequence[Segment], *, styles: bool = False
+    ) -> str:
+        """Render redacted record segments in the default text export format."""
+        if self._redactor.active:
+            # Public output drops control segments.
+            segments = list(Segment.filter_control(segments))
+        if styles:
+            return "".join(
+                (style.render(text) if style else text)
+                for text, style, _ in segments
+            )
+        return "".join(
+            segment.text for segment in segments if not segment.control
+        )
+
+    def _render_export_html(
+        self,
+        segments: Sequence[Segment],
+        *,
+        theme: Optional[TerminalTheme] = None,
+        code_format: Optional[str] = None,
+        inline_styles: bool = False,
+    ) -> str:
+        """Render redacted record segments in the default HTML export format."""
+        fragments: List[str] = []
+        append = fragments.append
+        _theme = theme or DEFAULT_TERMINAL_THEME
+        stylesheet = ""
+
+        render_code_format = CONSOLE_HTML_FORMAT if code_format is None else code_format
+
+        if inline_styles:
+            for text, style, _ in Segment.filter_control(
+                Segment.simplify(segments)
+            ):
+                text = escape(text)
+                if style:
+                    rule = style.get_html_style(_theme)
+                    if style.link:
+                        text = f'<a href="{style.link}">{text}</a>'
+                    text = f'<span style="{rule}">{text}</span>' if rule else text
+                append(text)
+        else:
+            styles: Dict[str, int] = {}
+            for text, style, _ in Segment.filter_control(
+                Segment.simplify(segments)
+            ):
+                text = escape(text)
+                if style:
+                    rule = style.get_html_style(_theme)
+                    style_number = styles.setdefault(rule, len(styles) + 1)
+                    if style.link:
+                        text = f'<a class="r{style_number}" href="{style.link}">{text}</a>'
+                    else:
+                        text = f'<span class="r{style_number}">{text}</span>'
+                append(text)
+            stylesheet_rules: List[str] = []
+            stylesheet_append = stylesheet_rules.append
+            for style_rule, style_number in styles.items():
+                if style_rule:
+                    stylesheet_append(f".r{style_number} {{{style_rule}}}")
+            stylesheet = "\n".join(stylesheet_rules)
+
+        return render_code_format.format(
+            code="".join(fragments),
+            stylesheet=stylesheet,
+            foreground=_theme.foreground_color.hex,
+            background=_theme.background_color.hex,
+        )
+
     def export_text(self, *, clear: bool = True, styles: bool = False) -> str:
         """Generate text from console contents (requires record=True argument in constructor).
 
@@ -2419,18 +2573,7 @@ class Console:
             segments = self._redactor.redact_export(
                 self._record_buffer[:], consume=clear
             )
-            if self._redactor.active:
-                # Public output drops control segments.
-                segments = list(Segment.filter_control(segments))
-            if styles:
-                text = "".join(
-                    (style.render(text) if style else text)
-                    for text, style, _ in segments
-                )
-            else:
-                text = "".join(
-                    segment.text for segment in segments if not segment.control
-                )
+            text = self._render_export_text(segments, styles=styles)
             if clear:
                 del self._record_buffer[:]
         return text
@@ -2474,54 +2617,15 @@ class Console:
         assert (
             self.record
         ), "To export console contents set record=True in the constructor or instance"
-        fragments: List[str] = []
-        append = fragments.append
-        _theme = theme or DEFAULT_TERMINAL_THEME
-        stylesheet = ""
-
-        render_code_format = CONSOLE_HTML_FORMAT if code_format is None else code_format
-
         with self._record_buffer_lock:
             segments = self._redactor.redact_export(
                 self._record_buffer[:], consume=clear
             )
-            if inline_styles:
-                for text, style, _ in Segment.filter_control(
-                    Segment.simplify(segments)
-                ):
-                    text = escape(text)
-                    if style:
-                        rule = style.get_html_style(_theme)
-                        if style.link:
-                            text = f'<a href="{style.link}">{text}</a>'
-                        text = f'<span style="{rule}">{text}</span>' if rule else text
-                    append(text)
-            else:
-                styles: Dict[str, int] = {}
-                for text, style, _ in Segment.filter_control(
-                    Segment.simplify(segments)
-                ):
-                    text = escape(text)
-                    if style:
-                        rule = style.get_html_style(_theme)
-                        style_number = styles.setdefault(rule, len(styles) + 1)
-                        if style.link:
-                            text = f'<a class="r{style_number}" href="{style.link}">{text}</a>'
-                        else:
-                            text = f'<span class="r{style_number}">{text}</span>'
-                    append(text)
-                stylesheet_rules: List[str] = []
-                stylesheet_append = stylesheet_rules.append
-                for style_rule, style_number in styles.items():
-                    if style_rule:
-                        stylesheet_append(f".r{style_number} {{{style_rule}}}")
-                stylesheet = "\n".join(stylesheet_rules)
-
-            rendered_code = render_code_format.format(
-                code="".join(fragments),
-                stylesheet=stylesheet,
-                foreground=_theme.foreground_color.hex,
-                background=_theme.background_color.hex,
+            rendered_code = self._render_export_html(
+                segments,
+                theme=theme,
+                code_format=code_format,
+                inline_styles=inline_styles,
             )
             if clear:
                 del self._record_buffer[:]
@@ -2557,6 +2661,128 @@ class Console:
         )
         with open(path, "w", encoding="utf-8") as write_file:
             write_file.write(html)
+
+    def seal_record(
+        self,
+        path: "Union[str, os.PathLike[str]]",
+        *,
+        key: bytes,
+        proxy: "Optional[FileProxy]" = None,
+    ) -> None:
+        """Seal the current record into an authenticated JSON file.
+
+        The seal captures, at one point in time, the recorded console output and
+        the not-yet-transferred tail of a bound :class:`~rich.file_proxy.FileProxy`.
+        Both exports share the same redacted contents and are authenticated with
+        an HMAC-SHA256 so a recipient can verify the file was not modified. Use
+        :func:`load_sealed_record` to read and verify the file.
+
+        Args:
+            path (str): Destination path; it must not already exist. The file only
+                becomes visible once it has been written in full.
+            key (bytes): A 32 byte secret key used for HMAC-SHA256 authentication.
+            proxy (FileProxy, optional): A ``FileProxy`` bound to this console, whose
+                unflushed tail is appended to the sealed contents. Omit to seal the
+                record buffer only.
+
+        Raises:
+            ValueError: If recording or ``redact_words`` are not enabled, the key is
+                not 32 bytes, ``proxy`` is not bound to this console, the proxy tail
+                contains characters outside printable ASCII, or the destination path
+                is already occupied.
+            RuntimeError: If the captured contents were consumed before the file was
+                published. Nothing is written and nothing is consumed in that case.
+        """
+        if not self.record:
+            raise ValueError(
+                "seal_record requires record=True in the Console constructor"
+            )
+        if not self._redactor.active:
+            raise ValueError(
+                "seal_record requires redact_words to be configured on the Console"
+            )
+        if not isinstance(key, bytes) or len(key) != _SEAL_KEY_LENGTH:
+            key_length = (
+                len(key) if isinstance(key, (bytes, bytearray)) else 0
+            )
+            raise ValueError(
+                f"key must be exactly {_SEAL_KEY_LENGTH} bytes, "
+                f"not {type(key).__name__} of length {key_length}"
+            )
+        if proxy is not None:
+            from .file_proxy import FileProxy
+
+            if not isinstance(proxy, FileProxy):
+                raise ValueError(
+                    "proxy must be a rich.file_proxy.FileProxy bound to this Console"
+                )
+            if proxy._seal_console is not self:
+                raise ValueError(
+                    "proxy must be bound to the Console sealing the record"
+                )
+        if os.path.exists(path):
+            raise ValueError(f"refusing to seal into an existing path: {path}")
+
+        with self._record_buffer_lock:
+            snapshot = self._record_buffer[:]
+            redactor_tail = self._redactor._tail
+            tail = proxy._seal_capture() if proxy is not None else ""
+            if not _SEAL_PRINTABLE_ASCII.match(tail):
+                raise ValueError(
+                    "the proxy tail must contain only printable ASCII characters "
+                    "(0x20-0x7e)"
+                )
+
+            combined = snapshot + [Segment(tail, None, False)] if tail else snapshot
+            redacted_segments, retained_tail = self._redactor.redact_sealed(
+                combined
+            )
+            text = self._render_export_text(redacted_segments)
+            html = self._render_export_html(redacted_segments)
+
+            mac = _sealed_mac(text, html, key)
+            record = {"text": text, "html": html, "mac": mac}
+
+            # Stage the complete file first; nothing is consumed until every
+            # pre-publication check below has succeeded.
+            directory = os.path.dirname(os.path.abspath(path))
+            temp_path = ""
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=directory,
+                    delete=False,
+                ) as temp_file:
+                    temp_path = temp_file.name
+                    json.dump(record, temp_file, ensure_ascii=False)
+
+                # Final pre-publication checks: the captured contents must still
+                # be exactly ours, untouched by ordinary clearing or another seal,
+                # and the captured proxy tail must still be in the proxy buffer.
+                if self._record_buffer[: len(snapshot)] != snapshot or (
+                    self._redactor._tail != redactor_tail
+                ):
+                    raise RuntimeError(
+                        "the sealed record contents were consumed before the "
+                        "file was published"
+                    )
+                if proxy is not None:
+                    proxy._seal_commit(tail)
+
+                # From here on both endpoints are committed; publication is a
+                # single atomic rename, so the complete file becomes visible and
+                # the intercepted record contents are consumed together.
+                os.replace(temp_path, path)
+                del self._record_buffer[: len(snapshot)]
+                self._redactor._tail = retained_tail
+            except BaseException:
+                if temp_path:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
+                raise
 
     def export_svg(
         self,
@@ -2850,6 +3076,52 @@ class Console:
         )
         with open(path, "w", encoding="utf-8") as write_file:
             write_file.write(svg)
+
+
+def load_sealed_record(
+    path: "Union[str, os.PathLike[str]]", *, key: bytes
+) -> Dict[str, str]:
+    """Verify and load a record sealed with :meth:`Console.seal_record`.
+
+    Args:
+        path (str): Path to the sealed record JSON file.
+        key (bytes): The 32 byte key used to seal the record.
+
+    Returns:
+        Dict[str, str]: A dictionary containing only ``text`` and ``html``.
+
+    Raises:
+        ValueError: If the file is not a sealed record, the key does not match,
+            or the contents have been modified.
+        OSError: If the path cannot be read.
+    """
+    if not isinstance(key, bytes) or len(key) != _SEAL_KEY_LENGTH:
+        key_length = (
+            len(key) if isinstance(key, (bytes, bytearray)) else 0
+        )
+        raise ValueError(
+            f"key must be exactly {_SEAL_KEY_LENGTH} bytes, "
+            f"not {type(key).__name__} of length {key_length}"
+        )
+    with open(path, "rb") as sealed_file:
+        raw = sealed_file.read()
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("sealed record is not valid JSON") from error
+    if (
+        not isinstance(record, dict)
+        or set(record) != set(_SEAL_FIELDS)
+        or not all(isinstance(record[field], str) for field in _SEAL_FIELDS)
+    ):
+        raise ValueError("sealed record has an unexpected structure")
+    text, html, mac = record["text"], record["html"], record["mac"]
+    expected_mac = _sealed_mac(text, html, key)
+    if not hmac.compare_digest(mac, expected_mac):
+        raise ValueError(
+            "sealed record failed authentication: wrong key or modified contents"
+        )
+    return {"text": text, "html": html}
 
 
 def _svg_hash(svg_main_code: str) -> str:

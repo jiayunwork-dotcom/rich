@@ -284,6 +284,35 @@ Unlike an export, a capture that ends in an incomplete word shows that partial w
 .. note::
     A console without ``redact_words`` behaves exactly as before.
 
+Sealing records
+^^^^^^^^^^^^^^^
+
+When handing a recorded diagnostic to an external party, you may want the recipient to be able to confirm the file has not been modified. Call :meth:`~rich.console.Console.seal_record` to write the current record as an authenticated JSON file. It requires both ``record=True`` and ``redact_words``, and a 32 byte key::
+
+    import os
+
+    from rich.console import Console, load_sealed_record
+
+    key = os.urandom(32)
+    console = Console(record=True, redact_words=("TOKEN7",))
+    console.print("using TOKEN7")
+    console.seal_record("diagnostic.json", key=key)
+
+The file contains the default ``text`` and ``html`` exports plus a ``mac`` field holding an HMAC-SHA256 over the two contents. The destination path must not already exist; the file is staged elsewhere and only becomes visible once it has been written in full. On success the sealed contents are consumed from the record, exactly like a clearing export.
+
+If you wrap a stream in a :class:`~rich.file_proxy.FileProxy` (as the Live display does), pass it as ``proxy`` to also include the text still held in its buffer that has not yet reached the console. That tail must be printable ASCII and is appended literally, without an added newline::
+
+    from rich.file_proxy import FileProxy
+
+    proxy = FileProxy(console, console.file)
+    proxy.write("not yet flushed")
+    console.seal_record("diagnostic.json", key=key, proxy=proxy)
+
+Verify a sealed record with :func:`~rich.console.load_sealed_record`, which returns only the ``text`` and ``html`` after authenticating them. A wrong key, a malformed file, or any modification raises ``ValueError``::
+
+    record = load_sealed_record("diagnostic.json", key=key)
+    print(record["text"])
+
 Exporting SVGs
 ^^^^^^^^^^^^^^
 
